@@ -1,0 +1,111 @@
+
+#include <AFMotor.h>
+#include <DHT.h>
+
+// --- Motor Setup (L293D Shield Port M4) ---
+AF_DCMotor fanMotor(4);
+
+// --- Ultrasonic Sensor Setup ---
+#define TRIG_PIN 22
+#define ECHO_PIN 23
+
+// --- DHT11 Sensor Setup ---
+#define DHT_PIN 24
+#define DHT_TYPE DHT11
+DHT dht(DHT_PIN, DHT_TYPE);
+
+// --- Tuning Ranges ---
+const float MIN_DIST_CM = 5.0;     // Closest distance (lowest distance-based speed)
+const float MAX_DIST_CM = 100.0;   // Furthest distance (highest distance-based speed)
+
+const float MIN_TEMP_C  = 20.0;    // Low temperature baseline
+const float MAX_TEMP_C  = 38.0;    // High temperature baseline
+
+const float MIN_HUM_RH  = 30.0;    // Low humidity baseline (%)
+const float MAX_HUM_RH  = 85.0;    // High humidity baseline (%)
+
+const int MIN_ACTIVE_PWM = 90;     // Minimum PWM so DC fan overcomes stall friction
+const int MAX_PWM        = 255;    // Maximum PWM speed
+
+// Weighting between distance and environment (0.0 to 1.0)
+const float DIST_WEIGHT = 0.50;
+const float ENV_WEIGHT  = 0.50;
+
+float clampFloat(float val, float minVal, float maxVal) {
+  if (val < minVal) return minVal;
+  if (val > maxVal) return maxVal;
+  return val;
+}
+
+float readDistanceCm() {
+  digitalWrite(TRIG_PIN, LOW);
+  delayMicroseconds(2);
+  digitalWrite(TRIG_PIN, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(TRIG_PIN, LOW);
+
+  // Timeout after 30 ms (approx. 515 cm max)
+  long duration = pulseIn(ECHO_PIN, HIGH, 30000);
+  if (duration == 0) {
+    return MAX_DIST_CM;
+  }
+  return (duration * 0.0343f) / 2.0f;
+}
+
+void setup() {
+
+  Serial.begin(9600);
+
+  pinMode(TRIG_PIN, OUTPUT);
+  pinMode(ECHO_PIN, INPUT);
+
+  dht.begin();
+
+  fanMotor.setSpeed(0);
+  fanMotor.run(FORWARD);
+}
+
+void loop() {
+  // 1. Read ultrasonic distance (closer -> slower, further -> faster)
+  float distanceCm = readDistanceCm();
+  float clampedDist = clampFloat(distanceCm, MIN_DIST_CM, MAX_DIST_CM);
+  float distRatio = (clampedDist - MIN_DIST_CM) / (MAX_DIST_CM - MIN_DIST_CM); // 0.0 to 1.0
+  float distanceSpeed = MIN_ACTIVE_PWM + distRatio * (MAX_PWM - MIN_ACTIVE_PWM);
+
+  // 2. Read DHT11 temperature and humidity (lower -> slower, higher -> faster)
+  float humidity = dht.readHumidity();
+  float temperature = dht.readTemperature(); // Celsius
+
+  float envSpeed = distanceSpeed; // Fallback if a read fails
+  if (!isnan(humidity) && !isnan(temperature)) {
+    float tempRatio = (clampFloat(temperature, MIN_TEMP_C, MAX_TEMP_C) - MIN_TEMP_C) /
+                      (MAX_TEMP_C - MIN_TEMP_C);
+    float humRatio  = (clampFloat(humidity, MIN_HUM_RH, MAX_HUM_RH) - MIN_HUM_RH) /
+                      (MAX_HUM_RH - MIN_HUM_RH);
+
+    // Combined environmental factor from 0.0 (cool & dry) to 1.0 (hot & humid)
+    float envRatio = clampFloat(0.5f * tempRatio + 0.5f * humRatio, 0.0f, 1.0f);
+    envSpeed = MIN_ACTIVE_PWM + envRatio * (MAX_PWM - MIN_ACTIVE_PWM);
+  } else {
+    Serial.println("Warning: Failed to read from DHT11 sensor.");
+  }
+
+  // 3. Combine both controls into final PWM speed (0 to 255)
+  float combinedSpeed = (DIST_WEIGHT * distanceSpeed) + (ENV_WEIGHT * envSpeed);
+  int fanPwm = (int)clampFloat(combinedSpeed, 0.0f, (float)MAX_PWM);
+
+  fanMotor.setSpeed(fanPwm);
+  fanMotor.run(FORWARD);
+
+  // Debug output in Serial Monitor
+  Serial.print("Dist: ");
+  Serial.print(distanceCm, 1);
+  Serial.print(" cm | Temp: ");
+  Serial.print(temperature, 1);
+  Serial.print(" C | Hum: ");
+  Serial.print(humidity, 1);
+  Serial.print("% | Fan PWM: ");
+  Serial.println(fanPwm);
+
+  delay(250);
+}
